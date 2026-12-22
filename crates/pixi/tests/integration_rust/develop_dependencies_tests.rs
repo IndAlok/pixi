@@ -1107,3 +1107,133 @@ openssl = ">=3.0"
     zlib explicit=true dev=["package-a", "package-b"] requested=Some(">=1.0, >=1.2, <1.3")
     "#);
 }
+
+/// drops the numpy dependency of the python 3.10 variant, like a recipe with a
+/// conditional dependency
+struct ConditionalNumpyBackend(PassthroughBackend);
+
+impl InMemoryBackend for ConditionalNumpyBackend {
+    fn capabilities(&self) -> BackendCapabilities {
+        self.0.capabilities()
+    }
+
+    fn identifier(&self) -> &str {
+        self.0.identifier()
+    }
+
+    fn conda_outputs(
+        &self,
+        params: CondaOutputsParams,
+        output_stream: &(dyn BackendOutputStream + Send + 'static),
+    ) -> Result<CondaOutputsResult, Box<CommunicationError>> {
+        let mut result = self.0.conda_outputs(params, output_stream)?;
+        for output in &mut result.outputs {
+            if output.metadata.variant["python"].to_string() == "3.10.*" {
+                output
+                    .run_dependencies
+                    .depends
+                    .retain(|dependency| dependency.name.as_str() != "numpy");
+            }
+        }
+        Ok(result)
+    }
+}
+
+struct ConditionalNumpyBackendInstantiator(PassthroughBackendInstantiator);
+
+impl InMemoryBackendInstantiator for ConditionalNumpyBackendInstantiator {
+    type Backend = ConditionalNumpyBackend;
+
+    fn initialize(
+        &self,
+        params: InitializeParams,
+    ) -> Result<Self::Backend, Box<CommunicationError>> {
+        Ok(ConditionalNumpyBackend(self.0.initialize(params)?))
+    }
+
+    fn identifier(&self) -> &str {
+        self.0.identifier()
+    }
+}
+
+/// a freshly written lock file must pass its own check, whichever build
+/// variant of the dev source each environment was solved for
+#[tokio::test]
+async fn test_dev_dependency_variants_keep_lock_file_up_to_date() {
+    setup_tracing();
+
+    let channel = create_test_package_database().into_channel().await.unwrap();
+    let backend_override = BackendOverride::from_memory(ConditionalNumpyBackendInstantiator(
+        PassthroughBackend::instantiator(),
+    ));
+    let pixi = PixiControl::new()
+        .unwrap()
+        .with_backend_override(backend_override);
+
+    create_source_package(
+        pixi.workspace_path(),
+        "variant-package",
+        "0.1.0",
+        r#"
+[package.run-dependencies]
+python = "*"
+numpy = ">=1.0"
+requests = { version = ">=2.0", when = { package = "python", version = ">=3.12" } }
+"#,
+    );
+
+    let manifest = |variants: &str| {
+        format!(
+            r#"
+[workspace]
+channels = ["{}"]
+platforms = ["{}"]
+preview = ["pixi-build"]
+build-variants = {{ python = {variants} }}
+
+[dev]
+variant-package = {{ path = "./variant-package" }}
+
+[feature.py310.dependencies]
+python = "3.10.*"
+
+[feature.numpy.dependencies]
+numpy = "*"
+
+[environments]
+py310 = ["py310"]
+grouped = {{ features = ["py310"], solve-group = "group" }}
+grouped-numpy = {{ features = ["py310", "numpy"], solve-group = "group" }}
+"#,
+            channel.url(),
+            Subdir::current().unwrap_or(Subdir::NoArch)
+        )
+    };
+
+    pixi.update_manifest(&manifest(r#"["3.10.*", "3.12.*"]"#))
+        .unwrap();
+    let lock_file = pixi.update_lock_file().await.unwrap();
+    let platform = Subdir::current().unwrap_or(Subdir::NoArch);
+    for (environment, python) in [
+        (consts::DEFAULT_ENVIRONMENT_NAME, "python ==3.12.0"),
+        ("py310", "python ==3.10.0"),
+        ("grouped", "python ==3.10.0"),
+    ] {
+        assert!(lock_file.contains_match_spec(environment, platform, python));
+    }
+    assert!(lock_file.contains_conda_package(
+        consts::DEFAULT_ENVIRONMENT_NAME,
+        platform,
+        "requests"
+    ));
+    assert!(!lock_file.contains_conda_package("py310", platform, "requests"));
+    // only the group's other environment asks for numpy
+    assert!(!lock_file.contains_conda_package("grouped", platform, "numpy"));
+    assert!(lock_file.contains_conda_package("grouped-numpy", platform, "numpy"));
+    pixi.lock().with_check(true).await.unwrap();
+
+    // dropping the variant an environment was solved for still invalidates it
+    pixi.update_manifest(&manifest(r#"["3.10.*", "3.11.*"]"#))
+        .unwrap();
+    pixi.lock().with_check(true).await.unwrap_err();
+}

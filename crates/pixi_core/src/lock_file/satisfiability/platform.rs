@@ -8,6 +8,7 @@ use std::{
 
 use dashmap::DashMap;
 use futures::TryStreamExt;
+use indexmap::IndexMap;
 use itertools::{Either, Itertools};
 use once_cell::sync::OnceCell;
 use pixi_command_dispatcher::{
@@ -467,6 +468,15 @@ impl Dependency {
             Dependency::PyPi(_, _, _) => None,
         }
     }
+
+    /// the `when` condition of a dependency of a dev source.
+    fn dev_condition(&self) -> Option<&MatchSpecCondition> {
+        match self {
+            Dependency::Conda(spec, _) => spec.condition.as_ref(),
+            Dependency::CondaSource(_, spec, _) => spec.matchspec.condition.as_ref(),
+            Dependency::Input(..) | Dependency::PyPi(..) => None,
+        }
+    }
 }
 
 /// A struct that records some information about an environment that has been
@@ -484,12 +494,22 @@ pub struct VerifiedIndividualEnvironment {
     pub conda_packages_used_by_pypi: HashSet<PackageName>,
 }
 
+/// the solved packages of an environment, and its virtual packages.
+pub type SolvedPackages<'a> = (
+    &'a PixiRecordsByName,
+    &'a HashMap<PackageName, GenericVirtualPackage>,
+);
+
 /// Resolve dev dependencies and get all their dependencies
+///
+/// the solver picks one variant of each output and skips dependencies whose
+/// `when` condition isn't met. with `solved`, both are left out here too.
 pub async fn resolve_dev_dependencies(
     dev_dependencies: Vec<(PackageName, SourceLocationSpec)>,
     command_dispatcher: &CommandDispatcher,
     channel_config: &rattler_conda_types::ChannelConfig,
     workspace_env_ref: WorkspaceEnvRef,
+    solved: Option<SolvedPackages<'_>>,
 ) -> Result<Vec<Dependency>, CommandDispatcherError<Box<PlatformUnsat>>> {
     // Dev source package names, used to filter out interdependencies. Each
     // dev source may provide more names than the one it was requested by.
@@ -516,16 +536,59 @@ pub async fn resolve_dev_dependencies(
 
     let resolved: Vec<_> = futures.try_collect().await.map_err_with(Box::new)?;
 
-    dev_source_names.extend(resolved.iter().flat_map(|(names, _)| names.iter().cloned()));
-    Ok(resolved
-        .into_iter()
-        .flat_map(|(_, dependencies)| dependencies)
-        .filter(|dependency| {
+    dev_source_names.extend(resolved.iter().flatten().map(|(name, _)| name.clone()));
+
+    let mut variants_by_output: IndexMap<PackageName, Vec<Vec<Dependency>>> = IndexMap::new();
+    for (name, mut dependencies) in resolved.into_iter().flatten() {
+        dependencies.retain(|dependency| {
             dependency
                 .conda_package_name()
                 .is_none_or(|name| !dev_source_names.contains(&name))
-        })
+        });
+        variants_by_output
+            .entry(name)
+            .or_default()
+            .push(dependencies);
+    }
+
+    if let Some(solved @ (records, virtual_packages)) = solved {
+        for variants in variants_by_output.values_mut() {
+            for dependencies in variants.iter_mut() {
+                dependencies.retain(|dependency| {
+                    dependency.dev_condition().is_none_or(|condition| {
+                        condition_is_met(condition, records, virtual_packages)
+                    })
+                });
+            }
+            let fits = |dependencies: &Vec<Dependency>| dev_variant_fits(dependencies, solved);
+            // when none fits, keep them all so verification reports the mismatch
+            if variants.iter().any(fits) {
+                variants.retain(fits);
+            }
+        }
+    }
+
+    Ok(variants_by_output
+        .into_values()
+        .flatten()
+        .flatten()
         .collect())
+}
+
+/// whether the solved packages satisfy all dependencies of a dev variant.
+fn dev_variant_fits(
+    dependencies: &[Dependency],
+    (records, virtual_packages): SolvedPackages<'_>,
+) -> bool {
+    dependencies.iter().all(|dependency| match dependency {
+        Dependency::Conda(spec, _) => {
+            find_matching_package(records, virtual_packages, spec.clone(), "".into()).is_ok()
+        }
+        Dependency::CondaSource(name, spec, _) => {
+            find_matching_source_package(records, name.clone(), spec.clone(), "".into()).is_ok()
+        }
+        Dependency::Input(..) | Dependency::PyPi(..) => true,
+    })
 }
 
 /// The `[dev]` entries that require a conda package, and the specs they
@@ -575,6 +638,7 @@ pub async fn resolve_environment_dev_dependencies(
         command_dispatcher,
         &setup.channel_config,
         setup.workspace_env_ref,
+        None,
     )
     .await?;
     let mut requirements = Vec::new();
@@ -606,8 +670,8 @@ pub async fn resolve_environment_dev_dependencies(
     Ok(dev_requirements)
 }
 
-/// Resolves the names a single dev dependency provides and all of its
-/// dependencies, unfiltered.
+/// resolves the variants of the outputs a single dev dependency provides, each
+/// with its output name and all of its dependencies, unfiltered.
 // The unboxed `PlatformUnsat` error is boxed by the caller when the
 // per-dependency futures are collected.
 #[allow(clippy::result_large_err)]
@@ -617,7 +681,7 @@ async fn resolve_single_dev_dependency(
     command_dispatcher: CommandDispatcher,
     channel_config: rattler_conda_types::ChannelConfig,
     workspace_env_ref: WorkspaceEnvRef,
-) -> Result<(Vec<PackageName>, Vec<Dependency>), CommandDispatcherError<PlatformUnsat>> {
+) -> Result<Vec<(PackageName, Vec<Dependency>)>, CommandDispatcherError<PlatformUnsat>> {
     let pinned_source = command_dispatcher
         .engine()
         .with_ctx(async |ctx| ctx.pin_and_checkout(source_spec).await)
@@ -642,16 +706,29 @@ async fn resolve_single_dev_dependency(
         .await
         .map_err_with(PlatformUnsat::from)?;
 
-    let dev_deps = DevSourceRecord::dev_source_dependencies(&dev_metadata.records);
+    dev_metadata
+        .records
+        .iter()
+        .map(|record| {
+            let dependencies = dev_record_dependencies(record, &package_name, &channel_config)?;
+            Ok((record.name.clone(), dependencies))
+        })
+        .collect()
+}
+
+/// the dependencies of a single dev source record, requested by the `[dev]`
+/// entry `package_name`.
+#[allow(clippy::result_large_err)]
+fn dev_record_dependencies(
+    record: &DevSourceRecord,
+    package_name: &PackageName,
+    channel_config: &rattler_conda_types::ChannelConfig,
+) -> Result<Vec<Dependency>, CommandDispatcherError<PlatformUnsat>> {
+    let dev_deps = DevSourceRecord::dev_source_dependencies(std::slice::from_ref(record));
 
     let (dev_source, dev_bin) =
         DevSourceRecord::split_into_source_and_binary_requirements(dev_deps);
 
-    let provided_names = dev_metadata
-        .records
-        .iter()
-        .map(|record| record.name.clone())
-        .collect();
     let mut dependencies = Vec::new();
 
     for (dep_name, dep) in dev_source.into_specs() {
@@ -667,7 +744,7 @@ async fn resolve_single_dev_dependency(
     for (dep_name, binary_spec) in dev_bin.into_specs() {
         // Convert BinarySpec to NamelessMatchSpec
         let nameless_spec = binary_spec
-            .try_into_nameless_match_spec(&channel_config)
+            .try_into_nameless_match_spec(channel_config)
             .map_err(|e| {
                 CommandDispatcherError::Failed(PlatformUnsat::FailedToParseMatchSpec(
                     dep_name.as_source().to_string(),
@@ -683,7 +760,7 @@ async fn resolve_single_dev_dependency(
         ));
     }
 
-    Ok((provided_names, dependencies))
+    Ok(dependencies)
 }
 
 fn verify_pypi_constraints<'a>(
@@ -920,6 +997,7 @@ async fn verify_package_platform_satisfiability(
         &ctx.command_dispatcher,
         &channel_config,
         platform_setup.workspace_env_ref.clone(),
+        Some((locked_pixi_records, &virtual_packages)),
     );
 
     // Determine the pypi packages provided by the locked conda packages.

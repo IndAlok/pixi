@@ -3482,6 +3482,10 @@ async fn spawn_extract_environment_task(
 
         // Get virtual packages for the build environment
         let virtual_packages = environment.virtual_packages(pixi_platform);
+        let virtual_packages_by_name = virtual_packages
+            .iter()
+            .map(|vpkg| (vpkg.name.clone(), vpkg.clone()))
+            .collect();
 
         let build_environment = BuildEnvironment::simple(pixi_platform.subdir(), virtual_packages);
 
@@ -3514,6 +3518,7 @@ async fn spawn_extract_environment_task(
             &command_dispatcher,
             &channel_config,
             workspace_env_ref,
+            Some((&grouped_repodata_records, &virtual_packages_by_name)),
         )
         .await
         .map_err(UpdateLockFileError::ExtractDevDependencies)?;
